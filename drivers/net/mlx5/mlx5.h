@@ -291,6 +291,10 @@ struct mlx5_dev_config {
 	int fill_overload_set; /* fill_overload_ms was given (0 is valid). */
 	uint32_t fill_runway_ns; /* Traffic a queue keeps posted at least (0: off). */
 	int fill_runway_set; /* fill_runway_ns was given (0 is valid). */
+	int fill_mimd; /* fill_dyn budgets grow and shrink multiplicatively. */
+	int fill_mimd_set; /* fill_mimd was given. */
+	uint32_t fill_period_ms; /* fill_mimd: smallest period. */
+	uint32_t fill_period_max_ms; /* fill_mimd: largest period. */
 };
 
 

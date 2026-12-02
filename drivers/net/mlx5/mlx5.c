@@ -219,6 +219,27 @@
 #define MLX5_FILL_RUNWAY_NS_MAX 1000000
 
 /*
+ * How a fill_dyn budget moves. 1 (default): multiplicatively, with no fixed
+ * window. A queue doubles its budget when a burst finds more backlog than
+ * the budget covers with fill_headroom to spare (or every posted buffer
+ * used), and halves it when a whole period's largest backlog would still be
+ * covered by half, or every fill_overload_ms of overload (instead of falling
+ * to the floor at once). The period P is not a constant: it is twice the
+ * interval between the queue's last two growth episodes (its bursts or
+ * stalls recur every G: buffers kept through 2G), between fill_period_ms
+ * and fill_period_max_ms.
+ * 0: the window policy of shUMEM CLAUDE.md 19-20 (fill_window_ms), kept for
+ * comparison.
+ */
+#define MLX5_FILL_MIMD "fill_mimd"
+#define MLX5_FILL_MIMD_DEFAULT 1
+#define MLX5_FILL_PERIOD_MS "fill_period_ms"
+#define MLX5_FILL_PERIOD_MS_DEFAULT 20
+#define MLX5_FILL_PERIOD_MAX_MS "fill_period_max_ms"
+#define MLX5_FILL_PERIOD_MAX_MS_DEFAULT 10240
+#define MLX5_FILL_PERIOD_MS_MAX 600000
+
+/*
  * Device parameter to specify skew in nanoseconds on Tx datapath,
  * it represents the time between SQ start WQE processing and
  * appearing actual packet data on the wire.
@@ -1976,6 +1997,13 @@ mlx5_args_check(const char *key, const char *val, void *opaque)
 	} else if (strcmp(MLX5_FILL_RUNWAY_NS, key) == 0) {
 		config->fill_runway_ns = tmp;
 		config->fill_runway_set = 1;
+	} else if (strcmp(MLX5_FILL_MIMD, key) == 0) {
+		config->fill_mimd = !!tmp;
+		config->fill_mimd_set = 1;
+	} else if (strcmp(MLX5_FILL_PERIOD_MS, key) == 0) {
+		config->fill_period_ms = tmp;
+	} else if (strcmp(MLX5_FILL_PERIOD_MAX_MS, key) == 0) {
+		config->fill_period_max_ms = tmp;
 	} else if (strcmp(MLX5_RXQ_PKT_PAD_EN, key) == 0) {
 		config->hw_padding = !!tmp;
 	} else if (strcmp(MLX5_RX_MPRQ_EN, key) == 0) {
@@ -2112,10 +2140,12 @@ mlx5_fill_args_validate(struct mlx5_dev_config *config)
 	if (!config->fill_dyn &&
 	    (config->fill_window_ms != 0 || config->fill_headroom != 0 ||
 	     config->fill_groups != 0 || config->fill_reserve_set ||
-	     config->fill_overload_set || config->fill_runway_set)) {
+	     config->fill_overload_set || config->fill_runway_set ||
+	     config->fill_mimd_set || config->fill_period_ms != 0 ||
+	     config->fill_period_max_ms != 0)) {
 		DRV_LOG(ERR, "fill_window_ms, fill_headroom, fill_groups,"
-			     " fill_reserve, fill_overload_ms and fill_runway_ns"
-			     " require fill_dyn");
+			     " fill_reserve, fill_overload_ms, fill_runway_ns,"
+			     " fill_mimd and fill_period[_max]_ms require fill_dyn");
 		rte_errno = EINVAL;
 		return -rte_errno;
 	}
@@ -2157,6 +2187,34 @@ mlx5_fill_args_validate(struct mlx5_dev_config *config)
 	if (config->fill_floor > config->fill_budget) {
 		DRV_LOG(ERR, "fill_floor (%u) cannot exceed fill_budget (%u)",
 			config->fill_floor, config->fill_budget);
+		rte_errno = EINVAL;
+		return -rte_errno;
+	}
+	if (!config->fill_mimd_set)
+		config->fill_mimd = MLX5_FILL_MIMD_DEFAULT;
+	if (config->fill_mimd && config->fill_window_ms != 0) {
+		DRV_LOG(ERR, "fill_window_ms is the window policy's: set"
+			     " fill_mimd=0 to use it");
+		rte_errno = EINVAL;
+		return -rte_errno;
+	}
+	if (!config->fill_mimd &&
+	    (config->fill_period_ms != 0 || config->fill_period_max_ms != 0)) {
+		DRV_LOG(ERR, "fill_period_ms and fill_period_max_ms require"
+			     " fill_mimd=1");
+		rte_errno = EINVAL;
+		return -rte_errno;
+	}
+	if (config->fill_period_ms == 0)
+		config->fill_period_ms = MLX5_FILL_PERIOD_MS_DEFAULT;
+	if (config->fill_period_max_ms == 0)
+		config->fill_period_max_ms =
+			RTE_MAX((uint32_t)MLX5_FILL_PERIOD_MAX_MS_DEFAULT,
+				config->fill_period_ms);
+	if (config->fill_period_ms > config->fill_period_max_ms ||
+	    config->fill_period_max_ms > MLX5_FILL_PERIOD_MS_MAX) {
+		DRV_LOG(ERR, "fill_period_ms <= fill_period_max_ms <= %u required",
+			MLX5_FILL_PERIOD_MS_MAX);
 		rte_errno = EINVAL;
 		return -rte_errno;
 	}
@@ -2208,14 +2266,26 @@ mlx5_fill_args_validate(struct mlx5_dev_config *config)
 		rte_errno = EINVAL;
 		return -rte_errno;
 	}
-	DRV_LOG(INFO, "FILL-ring Rx enabled with credits: each Rx queue is"
-		" entitled to %u buffers and keeps at least %u posted;"
-		" window %u ms, headroom %u%%; %u credit pool(s), reserve %u;"
-		" overload after %u ms without an empty poll, runway %u ns (0: off)",
-		config->fill_budget, config->fill_floor,
-		config->fill_window_ms, config->fill_headroom,
-		config->fill_groups, config->fill_reserve,
-		config->fill_overload_ms, config->fill_runway_ns);
+	if (config->fill_mimd)
+		DRV_LOG(INFO, "FILL-ring Rx enabled with credits: each Rx queue"
+			" is entitled to %u buffers and keeps at least %u posted;"
+			" multiplicative budgets, period %u-%u ms, headroom %u%%;"
+			" %u credit pool(s), reserve %u; overload after %u ms"
+			" without an empty poll, runway %u ns (0: off)",
+			config->fill_budget, config->fill_floor,
+			config->fill_period_ms, config->fill_period_max_ms,
+			config->fill_headroom, config->fill_groups,
+			config->fill_reserve, config->fill_overload_ms,
+			config->fill_runway_ns);
+	else
+		DRV_LOG(INFO, "FILL-ring Rx enabled with credits: each Rx queue"
+			" is entitled to %u buffers and keeps at least %u posted;"
+			" window %u ms, headroom %u%%; %u credit pool(s), reserve %u;"
+			" overload after %u ms without an empty poll, runway %u ns (0: off)",
+			config->fill_budget, config->fill_floor,
+			config->fill_window_ms, config->fill_headroom,
+			config->fill_groups, config->fill_reserve,
+			config->fill_overload_ms, config->fill_runway_ns);
 	return 0;
 }
 
@@ -2283,6 +2353,9 @@ mlx5_args(struct mlx5_dev_config *config, struct rte_devargs *devargs)
 		MLX5_FILL_RESERVE,
 		MLX5_FILL_OVERLOAD_MS,
 		MLX5_FILL_RUNWAY_NS,
+		MLX5_FILL_MIMD,
+		MLX5_FILL_PERIOD_MS,
+		MLX5_FILL_PERIOD_MAX_MS,
 		NULL,
 	};
 	struct rte_kvargs *kvlist;

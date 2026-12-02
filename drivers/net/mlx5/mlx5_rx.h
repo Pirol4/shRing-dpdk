@@ -186,6 +186,19 @@ struct mlx5_rxq_data {
 	uint64_t fill_rate_tsc; /* Start of the current rate measurement. */
 	uint32_t fill_rate_pi; /* rq_pi at that start. */
 	uint16_t fill_rate_floor[2]; /* Floor the rate called for: last and current window. */
+	/*
+	 * fill_mimd: the budget doubles when a burst finds more backlog than
+	 * the budget's headroom covers and halves when a whole period used
+	 * little of it, or every fill_overload_tsc of overload. The period is
+	 * twice the interval between the queue's last two growth episodes.
+	 */
+	uint8_t fill_mimd; /* Multiplicative policy; 0: the window policy. */
+	uint16_t fill_want; /* Budget the last raise asked for (retried if short). */
+	uint64_t fill_period_tsc; /* Current period P. */
+	uint64_t fill_period_min_tsc; /* Smallest P (fill_period_ms). */
+	uint64_t fill_period_max_tsc; /* Largest P (fill_period_max_ms). */
+	uint64_t fill_period_end; /* TSC at which the current period closes. */
+	uint64_t fill_need_tsc; /* Start of the last growth episode; 0: none. */
 	struct {
 		uint64_t budget_sum; /* Budget summed at every clock read. */
 		uint32_t samples; /* Clock reads, for the mean budget. */
@@ -198,6 +211,10 @@ struct mlx5_rxq_data {
 		uint16_t rate_floor_max; /* Largest floor its packet rate called for. */
 		uint16_t budget_max; /* Largest budget held. */
 		uint16_t peak_max; /* Largest backlog seen. */
+		uint32_t cuts; /* fill_mimd: halvings for an unused budget. */
+		uint32_t ov_cuts; /* fill_mimd: halvings under overload. */
+		uint32_t episodes; /* fill_mimd: growth episodes (P re-measured). */
+		uint32_t period_max_ms; /* fill_mimd: largest P reached. */
 	} fill_stats;
 	// int head;
 	// uint32_t rq_ci;

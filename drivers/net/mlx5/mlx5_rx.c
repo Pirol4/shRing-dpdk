@@ -1356,6 +1356,10 @@ mlx5_rxq_fill_floor_now(const struct mlx5_rxq_data *rxq)
  *   Lower the budget if it is above the target: only at the end of a window.
  */
 static __rte_noinline void
+mlx5_rxq_fill_apply(struct mlx5_rxq_data *rxq, uint32_t target,
+		    bool may_shrink);
+
+static __rte_noinline void
 mlx5_rxq_fill_rebudget(struct mlx5_rxq_data *rxq, bool saturated,
 		       bool may_shrink)
 {
@@ -1363,15 +1367,35 @@ mlx5_rxq_fill_rebudget(struct mlx5_rxq_data *rxq, bool saturated,
 	const uint32_t floor = mlx5_rxq_fill_floor_now(rxq);
 	const uint32_t peak = RTE_MAX(rxq->fill_peak[0], rxq->fill_peak[1]);
 	uint32_t target = peak * rxq->fill_headroom / 100;
-	uint16_t budget = rxq->fill_budget;
 
-	rxq->fill_short = 0;
 	if (saturated)
-		target = RTE_MAX(target, 2u * budget);
+		target = RTE_MAX(target, 2u * rxq->fill_budget);
 	target = RTE_MIN(RTE_MAX(target, floor), ring);
 	/* Overloaded: more buffers would only hold its packets longer. */
 	if (rxq->fill_overloaded)
 		target = floor;
+	mlx5_rxq_fill_apply(rxq, target, may_shrink);
+}
+
+/**
+ * Move the budget of a queue to a target: take credits from the pools (and
+ * ask a borrower back when short of its own) to raise it, or lower it and
+ * let the credits return as the buffers above it are read.
+ *
+ * @param rxq
+ *   Pointer to RX queue structure.
+ * @param target
+ *   Budget wanted, already within the floor and the ring.
+ * @param may_shrink
+ *   Lower the budget if it is above the target.
+ */
+static __rte_noinline void
+mlx5_rxq_fill_apply(struct mlx5_rxq_data *rxq, uint32_t target,
+		    bool may_shrink)
+{
+	uint16_t budget = rxq->fill_budget;
+
+	rxq->fill_short = 0;
 	if (target > budget) {
 		uint16_t want = target - budget;
 		/*
@@ -1400,6 +1424,7 @@ mlx5_rxq_fill_rebudget(struct mlx5_rxq_data *rxq, bool saturated,
 			++rxq->fill_stats.grows;
 		if (want != 0) {
 			rxq->fill_short = 1;
+			rxq->fill_want = target;
 			++rxq->fill_stats.denied;
 			if (budget < rxq->fill_entitled)
 				mlx5_rxq_fill_reclaim(rxq,
@@ -1413,6 +1438,109 @@ mlx5_rxq_fill_rebudget(struct mlx5_rxq_data *rxq, bool saturated,
 	rxq->fill_budget = budget;
 	if (budget > rxq->fill_stats.budget_max)
 		rxq->fill_stats.budget_max = budget;
+}
+
+/**
+ * Halve a fill_mimd budget, never below the floor.
+ *
+ * @param rxq
+ *   Pointer to RX queue structure.
+ */
+static void
+mlx5_rxq_fill_halve(struct mlx5_rxq_data *rxq)
+{
+	const uint32_t floor = mlx5_rxq_fill_floor_now(rxq);
+
+	mlx5_rxq_fill_apply(rxq, RTE_MAX((uint32_t)rxq->fill_budget / 2,
+					 floor), true);
+}
+
+/**
+ * Double a fill_mimd budget: a burst found more backlog than it covers.
+ *
+ * The new budget is twice the old one, or the backlog with its headroom if
+ * that is more. A growth that raises the budget is a growth episode (raises
+ * less than the smallest period apart are one episode), and the period
+ * becomes twice the interval since the previous episode: a queue whose
+ * bursts or stalls recur every G keeps its buffers through 2G, so no period
+ * between two of them is quiet enough to cut, while a lone burst's buffers
+ * go back after the smallest period. No window is fixed: the memory is what
+ * the queue's own recurrence calls for, between fill_period_ms and
+ * fill_period_max_ms.
+ *
+ * @param rxq
+ *   Pointer to RX queue structure.
+ * @param backlog
+ *   Backlog the burst found.
+ */
+static __rte_noinline void
+mlx5_rxq_fill_mimd_grow(struct mlx5_rxq_data *rxq, uint32_t backlog)
+{
+	const uint32_t ring = 1 << rxq->elts_n;
+	const uint32_t floor = mlx5_rxq_fill_floor_now(rxq);
+	const uint16_t before = rxq->fill_budget;
+	uint32_t target = RTE_MAX(2u * rxq->fill_budget,
+				  (backlog * rxq->fill_headroom + 99) / 100);
+	uint64_t now;
+
+	target = RTE_MIN(RTE_MAX(target, floor), ring);
+	if (target <= before)
+		return;
+	mlx5_rxq_fill_apply(rxq, target, false);
+	if (rxq->fill_budget <= before)
+		return;
+	now = rte_rdtsc();
+	if (rxq->fill_need_tsc == 0) {
+		rxq->fill_need_tsc = now;
+	} else if (now - rxq->fill_need_tsc >= rxq->fill_period_min_tsc) {
+		const uint64_t period = 2 * (now - rxq->fill_need_tsc);
+		uint32_t ms;
+
+		rxq->fill_period_tsc = RTE_MIN(period,
+					       rxq->fill_period_max_tsc);
+		rxq->fill_need_tsc = now;
+		++rxq->fill_stats.episodes;
+		ms = rxq->fill_period_tsc * 1000 / rte_get_tsc_hz();
+		if (ms > rxq->fill_stats.period_max_ms)
+			rxq->fill_stats.period_max_ms = ms;
+	}
+}
+
+/**
+ * Close a fill_mimd period if its time is up, at a clock read.
+ *
+ * The budget halves when the period's largest backlog, with its headroom,
+ * fits in half of it, so the cut does not by itself call for growth.
+ *
+ * @param rxq
+ *   Pointer to RX queue structure.
+ * @param now
+ *   TSC of this clock read.
+ */
+static void
+mlx5_rxq_fill_mimd_tick(struct mlx5_rxq_data *rxq, uint64_t now)
+{
+	uint32_t peak;
+
+	/* Short of its own credits: what it asked back may be there now. */
+	if (rxq->fill_short && rxq->fill_budget < rxq->fill_entitled &&
+	    !rxq->fill_overloaded)
+		mlx5_rxq_fill_apply(rxq, rxq->fill_want, false);
+	if (rxq->fill_period_end == 0)
+		rxq->fill_period_end = now + rxq->fill_period_tsc;
+	if (now < rxq->fill_period_end)
+		return;
+	peak = rxq->fill_peak[1];
+	rxq->fill_peak[1] = 0;
+	rxq->fill_rate_floor[0] = rxq->fill_rate_floor[1];
+	rxq->fill_rate_floor[1] = 0;
+	if (!rxq->fill_overloaded &&
+	    rxq->fill_budget > mlx5_rxq_fill_floor_now(rxq) &&
+	    peak * rxq->fill_headroom / 100 <= rxq->fill_budget / 2u) {
+		mlx5_rxq_fill_halve(rxq);
+		++rxq->fill_stats.cuts;
+	}
+	rxq->fill_period_end = now + rxq->fill_period_tsc;
 }
 
 /**
@@ -1449,6 +1577,23 @@ mlx5_rxq_fill_overload(struct mlx5_rxq_data *rxq, uint64_t now)
 	}
 	if (rxq->fill_busy_since == 0) {
 		rxq->fill_busy_since = now;
+		return;
+	}
+	if (rxq->fill_mimd) {
+		/*
+		 * Multiplicative: half the budget for every fill_overload_tsc
+		 * without an empty poll, down to the floor, so a queue that is
+		 * only briefly behind keeps most of what absorbs its bursts.
+		 */
+		if (now - rxq->fill_busy_since < rxq->fill_overload_tsc)
+			return;
+		if (!rxq->fill_overloaded) {
+			rxq->fill_overloaded = 1;
+			++rxq->fill_stats.overloads;
+		}
+		rxq->fill_busy_since = now;
+		++rxq->fill_stats.ov_cuts;
+		mlx5_rxq_fill_halve(rxq);
 		return;
 	}
 	if (rxq->fill_overloaded ||
@@ -1496,8 +1641,12 @@ mlx5_rxq_fill_runway(struct mlx5_rxq_data *rxq, uint64_t now)
 	rxq->fill_rate_floor[1] = floor;
 	if (floor > rxq->fill_stats.rate_floor_max)
 		rxq->fill_stats.rate_floor_max = floor;
-	if (floor > rxq->fill_budget)
-		mlx5_rxq_fill_rebudget(rxq, false, false);
+	if (floor > rxq->fill_budget) {
+		if (rxq->fill_mimd)
+			mlx5_rxq_fill_apply(rxq, floor, false);
+		else
+			mlx5_rxq_fill_rebudget(rxq, false, false);
+	}
 }
 
 /**
@@ -1518,6 +1667,10 @@ mlx5_rxq_fill_tick(struct mlx5_rxq_data *rxq)
 		mlx5_rxq_fill_runway(rxq, now);
 	if (rxq->fill_overload_tsc != 0)
 		mlx5_rxq_fill_overload(rxq, now);
+	if (rxq->fill_mimd) {
+		mlx5_rxq_fill_mimd_tick(rxq, now);
+		return;
+	}
 	if (now < rxq->fill_window_end) {
 		/*
 		 * Short of its own credits: what it asked back may be in the
@@ -1597,6 +1750,21 @@ mlx5_rxq_fill_credits(struct mlx5_rxq_data *rxq, uint16_t nb_rx,
 	saturated = backlog >= posted_before;
 	if (backlog > rxq->fill_stats.peak_max)
 		rxq->fill_stats.peak_max = backlog;
+	if (rxq->fill_mimd) {
+		/*
+		 * Only a new peak of the period is looked at, so a budget the
+		 * pool could not raise is not retried at every burst (the
+		 * clock read retries it). Overloaded, it does not grow.
+		 */
+		if (likely(backlog <= rxq->fill_peak[1]))
+			return;
+		rxq->fill_peak[1] = RTE_MIN(backlog, (uint32_t)UINT16_MAX);
+		if (!rxq->fill_overloaded &&
+		    (saturated ||
+		     backlog * rxq->fill_headroom > rxq->fill_budget * 100u))
+			mlx5_rxq_fill_mimd_grow(rxq, backlog);
+		return;
+	}
 	/*
 	 * A backlog that used every posted buffer only says the need is
 	 * larger. Remember one that calls for the doubled budget, or the end
@@ -1636,6 +1804,14 @@ mlx5_rxq_fill_stats_log(const struct mlx5_rxq_data *rxq)
 		__atomic_load_n(rxq->fill_pool, __ATOMIC_RELAXED),
 		rxq->fill_stats.overloads, mlx5_rxq_fill_floor_now(rxq),
 		rxq->fill_stats.rate_floor_max);
+	if (rxq->fill_mimd)
+		DRV_LOG(INFO, "port %u Rx queue %u: FILL mimd: %u cuts,"
+			" %u overload cuts, %u growth episodes;"
+			" period %" PRIu64 " ms now, %u max",
+			rxq->port_id, rxq->idx, rxq->fill_stats.cuts,
+			rxq->fill_stats.ov_cuts, rxq->fill_stats.episodes,
+			rxq->fill_period_tsc * 1000 / rte_get_tsc_hz(),
+			rxq->fill_stats.period_max_ms);
 }
 
 /**
