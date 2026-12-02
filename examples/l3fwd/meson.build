@@ -16,5 +16,6 @@ sources = files(
         'l3fwd_fib.c',
         'l3fwd_lpm.c',
         'l3fwd_work.c',
+        'l3fwd_nf.c',
         'main.c',
 )

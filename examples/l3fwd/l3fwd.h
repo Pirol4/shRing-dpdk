@@ -9,6 +9,7 @@
 #include <rte_vect.h>
 
 #include "l3fwd_work.h"
+#include "l3fwd_nf.h"
 
 #define DO_RFC_1812_CHECKS
 
@@ -86,6 +87,7 @@ struct lcore_conf {
 	uint64_t     rx_pkts; /**< packets received, same span as rx_cycles */
 	uint64_t     fwd_cycles; /**< non-empty Rx burst through send_packets */
 	struct l3fwd_work work; /**< synthetic work and occupancy (l3fwd_work.h) */
+	struct l3fwd_nf nf; /**< NAT / load balancer state (l3fwd_nf.h) */
 #define NB_MEM_CALLS (256 * 256 * 16)
 #define NB_MEM_CALLS_MASK (NB_MEM_CALLS- 1)
 	uint64_t mem_calls[NB_MEM_CALLS];

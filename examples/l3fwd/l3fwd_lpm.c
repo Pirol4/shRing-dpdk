@@ -249,6 +249,7 @@ lpm_main_loop(__rte_unused void *dummy)
 				qconf->rx_pkts += nb_rx;
 			}
 			l3fwd_work_do(&qconf->work, pkts_burst, nb_rx);
+			l3fwd_nf_do(&qconf->nf, pkts_burst, nb_rx);
 
 #if defined RTE_ARCH_X86 || defined __ARM_NEON \
 			 || defined RTE_ARCH_PPC_64
@@ -269,6 +270,7 @@ lpm_main_loop(__rte_unused void *dummy)
 			qconf->rx_pkts = 0;
 			qconf->fwd_cycles = 0;
 			l3fwd_work_reset(&qconf->work);
+			l3fwd_nf_reset(&qconf->nf);
 			total_tsc = 0;
 			total_start_tsc = rte_rdtsc();
 			valid_measurements = true;
@@ -313,6 +315,7 @@ lpm_main_loop(__rte_unused void *dummy)
 	       qconf->rx_pkts ? (double)qconf->fwd_cycles / qconf->rx_pkts : 0.0,
 	       (uint64_t)(rte_get_tsc_hz() / 1E6));
 	l3fwd_work_report(lcore_id, qconf->rx_pkts);
+	l3fwd_nf_report(lcore_id, qconf->rx_pkts);
 
 	return 0;
 }
