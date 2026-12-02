@@ -199,6 +199,7 @@ struct mlx5_rxq_data {
 	uint64_t fill_period_max_tsc; /* Largest P (fill_period_max_ms). */
 	uint64_t fill_period_end; /* TSC at which the current period closes. */
 	uint64_t fill_need_tsc; /* Start of the last growth episode; 0: none. */
+	uint32_t fill_period_pi; /* rq_pi when the current period began. */
 	struct {
 		uint64_t budget_sum; /* Budget summed at every clock read. */
 		uint32_t samples; /* Clock reads, for the mean budget. */

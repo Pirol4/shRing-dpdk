@@ -1510,7 +1510,11 @@ mlx5_rxq_fill_mimd_grow(struct mlx5_rxq_data *rxq, uint32_t backlog)
  * Close a fill_mimd period if its time is up, at a clock read.
  *
  * The budget halves when the period's largest backlog, with its headroom,
- * fits in half of it, so the cut does not by itself call for growth.
+ * fits in half of it, so the cut does not by itself call for growth. A
+ * period in which the queue received nothing is no evidence of a smaller
+ * need and cuts nothing: an idle queue's posted buffers are not written, so
+ * they cost no cache, and a pause in the traffic does not make the queue
+ * relearn its bursts when the traffic comes back.
  *
  * @param rxq
  *   Pointer to RX queue structure.
@@ -1521,20 +1525,25 @@ static void
 mlx5_rxq_fill_mimd_tick(struct mlx5_rxq_data *rxq, uint64_t now)
 {
 	uint32_t peak;
+	bool idle;
 
 	/* Short of its own credits: what it asked back may be there now. */
 	if (rxq->fill_short && rxq->fill_budget < rxq->fill_entitled &&
 	    !rxq->fill_overloaded)
 		mlx5_rxq_fill_apply(rxq, rxq->fill_want, false);
-	if (rxq->fill_period_end == 0)
+	if (rxq->fill_period_end == 0) {
 		rxq->fill_period_end = now + rxq->fill_period_tsc;
+		rxq->fill_period_pi = rxq->rq_pi;
+	}
 	if (now < rxq->fill_period_end)
 		return;
+	idle = rxq->rq_pi == rxq->fill_period_pi;
+	rxq->fill_period_pi = rxq->rq_pi;
 	peak = rxq->fill_peak[1];
 	rxq->fill_peak[1] = 0;
 	rxq->fill_rate_floor[0] = rxq->fill_rate_floor[1];
 	rxq->fill_rate_floor[1] = 0;
-	if (!rxq->fill_overloaded &&
+	if (!idle && !rxq->fill_overloaded &&
 	    rxq->fill_budget > mlx5_rxq_fill_floor_now(rxq) &&
 	    peak * rxq->fill_headroom / 100 <= rxq->fill_budget / 2u) {
 		mlx5_rxq_fill_halve(rxq);
